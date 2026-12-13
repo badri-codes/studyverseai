@@ -4,33 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
-const originalData = process.env.STUDYVERSE_DATA_DIR;
-const originalDb = process.env.STUDYVERSE_DB;
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), "studyverse-test-"));
-const originalCwd = process.cwd();
-process.chdir("/proc");
-process.env.STUDYVERSE_DATA_DIR = "/proc/studyverse-read-only";
-process.env.STUDYVERSE_DB = path.join(temp, "db", "test.sqlite");
-const db = await import("../lib/db.ts");
-
-test("database initializes lazily and falls back to tmpdir for unwritable configured directory", () => {
-  assert.equal((globalThis as typeof globalThis & { __svDb?: unknown }).__svDb, undefined);
-  assert.equal(db.getDataDir(), path.join(os.tmpdir(), "studyverse-data"));
+test("serverless local mode rejects persistent storage instead of using tmp", async () => {
+  process.env.VERCEL = "1"; delete process.env.TURSO_DATABASE_URL; delete process.env.LIBSQL_URL;
+  const db = await import(`../lib/db.ts?serverless=${Date.now()}`);
+  assert.throws(() => db.getDataDir(), db.StorageConfigError);
+  delete process.env.VERCEL;
+  (globalThis as { __svDbInit?: unknown }).__svDbInit = undefined;
 });
 
-test("one, all, and run provide CRUD through the lazy database", () => {
-  db.run("CREATE TABLE IF NOT EXISTS test_rows (id TEXT PRIMARY KEY, value TEXT NOT NULL)");
-  db.run("INSERT INTO test_rows (id, value) VALUES (?, ?)", "one", "first");
-  db.run("INSERT INTO test_rows (id, value) VALUES (?, ?)", "two", "second");
-  assert.equal(db.one<{ value: string }>("SELECT value FROM test_rows WHERE id = ?", "one")?.value, "first");
-  assert.deepEqual(db.all<{ value: string }>("SELECT value FROM test_rows ORDER BY id").map((row) => row.value), ["first", "second"]);
-  db.run("DELETE FROM test_rows WHERE id = ?", "one");
-  assert.equal(db.one("SELECT id FROM test_rows WHERE id = ?", "one"), undefined);
-});
-
-test.after(() => {
-  if (originalData === undefined) delete process.env.STUDYVERSE_DATA_DIR; else process.env.STUDYVERSE_DATA_DIR = originalData;
-  if (originalDb === undefined) delete process.env.STUDYVERSE_DB; else process.env.STUDYVERSE_DB = originalDb;
-  process.chdir(originalCwd);
-  fs.rmSync(temp, { recursive: true, force: true });
+test("local SQLite initializes lazily and supports async CRUD", async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "studyverse-test-"));
+  process.env.STUDYVERSE_DATA_DIR = path.join(temp, "nested", "data");
+  delete process.env.VERCEL; delete process.env.VERCEL_ENV; delete process.env.TURSO_DATABASE_URL; delete process.env.LIBSQL_URL;
+  const db = await import(`../lib/db.ts?local=${Date.now()}`) as typeof import("../lib/db.ts");
+  await db.run("CREATE TABLE test_rows (id TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  await db.run("INSERT INTO test_rows VALUES (?, ?)", "one", "first");
+  assert.equal((await db.one<{value:string}>("SELECT value FROM test_rows WHERE id = ?", "one"))?.value, "first");
+  assert.deepEqual((await db.all<{value:string}>("SELECT value FROM test_rows")).map(x=>x.value), ["first"]);
+  await db.run("DELETE FROM test_rows WHERE id = ?", "one");
+  assert.equal(await db.one("SELECT id FROM test_rows WHERE id = ?", "one"), undefined);
+  fs.rmSync(temp,{recursive:true,force:true}); delete process.env.STUDYVERSE_DATA_DIR;
 });

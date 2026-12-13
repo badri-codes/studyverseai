@@ -8,7 +8,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     const current = await getCurrentUser();
     if (!current) return new Response("Unauthorized", { status: 401 });
     const { id } = await params;
-    const material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", id, current.user.id);
+    const material = await one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", id, current.user.id);
     if (!material) return new Response("Not found", { status: 404 });
     const content = material.ai_notes || material.notes;
     if (!content) return new Response("No notes have been generated yet.", { status: 409 });

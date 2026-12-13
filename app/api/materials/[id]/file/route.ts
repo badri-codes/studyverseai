@@ -1,7 +1,7 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { getCurrentUser } from "@/lib/auth";
-import { one, getUploadDir } from "@/lib/db";
+import { one } from "@/lib/db";
+import { readUpload } from "@/lib/storage";
 import type { Material } from "@/lib/types";
 
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -9,14 +9,14 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     const current = await getCurrentUser();
     if (!current) return new Response("Unauthorized", { status: 401 });
     const { id } = await params;
-    const material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", id, current.user.id);
+    const material = await one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", id, current.user.id);
     if (!material || !material.filename) return new Response("Not found", { status: 404 });
 
-    const uploadDir = getUploadDir();
-    const filePath = path.join(uploadDir, path.basename(material.filename));
     try {
-      const buffer = await fs.readFile(filePath);
-      const safeName = material.filename.replace(/[^a-z0-9._-]/gi, "_");
+      const buffer = await readUpload(material.filename);
+      if (!buffer) return new Response("File missing from storage", { status: 404 });
+      const rawName = path.basename(material.filename.split("?")[0]) || "material";
+      const safeName = rawName.replace(/[^a-z0-9._-]/gi, "_");
       return new Response(new Uint8Array(buffer), {
         headers: {
           "content-type": material.mime || "application/octet-stream",

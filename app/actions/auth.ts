@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 import { checkLoginRate, clearLoginRate, createSession, createUser, getCurrentUser, verifyPassword, destroySession } from "@/lib/auth";
-import { one, run, nowIso } from "@/lib/db";
+import { one, run, nowIso, StorageConfigError } from "@/lib/db";
 import { evaluateAchievements } from "@/lib/progress";
 import type { ActionResult } from "@/lib/types";
 
@@ -36,14 +36,21 @@ export async function signupAction(_prev: AuthState, formData: FormData): Promis
   }
   if (parsed.data.password !== confirm) return { fieldErrors: { confirm: "Passwords do not match" }, error: "Passwords do not match." };
 
-  const existing = one<{ id: string }>("SELECT id FROM users WHERE email = ?", parsed.data.email);
+  let existing: { id: string } | undefined;
+  try {
+    existing = await one<{ id: string }>("SELECT id FROM users WHERE email = ?", parsed.data.email);
+  } catch (err) {
+    if (err instanceof StorageConfigError) return { error: err.message };
+    return { error: "We could not create your account. Please try again." };
+  }
   if (existing) return { error: "An account with this email already exists. Try signing in." };
 
   try {
-    const id = createUser(parsed.data.email, parsed.data.password, parsed.data.name);
+    const id = await createUser(parsed.data.email, parsed.data.password, parsed.data.name);
     await createSession(id);
-    evaluateAchievements(id);
-  } catch {
+    await evaluateAchievements(id);
+  } catch (err) {
+    if (err instanceof StorageConfigError) return { error: err.message };
     return { error: "We could not create your account. Please try again." };
   }
   redirect("/onboarding");
@@ -58,17 +65,18 @@ export async function loginAction(_prev: AuthState, formData: FormData): Promise
   if (!email || !password) return { error: "Enter your email and password." };
   let row: { id: string; password_hash: string; onboarding: number } | undefined;
   try {
-    if (!checkLoginRate(`login:${email}`)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
-    row = one<{ id: string; password_hash: string; onboarding: number }>(
+    if (!await checkLoginRate(`login:${email}`)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
+    row = await one<{ id: string; password_hash: string; onboarding: number }>(
       `SELECT u.id, u.password_hash, p.onboarded AS onboarding FROM users u JOIN profiles p ON p.user_id = u.id WHERE u.email = ?`,
       email,
     );
     if (!row || !verifyPassword(password, row.password_hash)) {
       return { error: "Email or password is incorrect." };
     }
-    clearLoginRate(`login:${email}`);
+    await clearLoginRate(`login:${email}`);
     await createSession(row.id);
-  } catch {
+  } catch (err) {
+    if (err instanceof StorageConfigError) return { error: err.message };
     return { error: "Sign in is temporarily unavailable. Please try again." };
   }
   redirect(row.onboarding ? safeNext : "/onboarding");
@@ -100,7 +108,13 @@ const profileSchema = z.object({
 });
 
 export async function saveProfileAction(_prev: AuthState, formData: FormData): Promise<AuthState> {
-  const current = await getCurrentUser();
+  let current: Awaited<ReturnType<typeof getCurrentUser>>;
+  try {
+    current = await getCurrentUser();
+  } catch (err) {
+    if (err instanceof StorageConfigError) return { error: err.message };
+    return { error: "We could not save your profile. Please try again." };
+  }
   if (!current) return { error: "Your session expired. Please sign in again." };
 
   const parsed = profileSchema.safeParse({
@@ -131,7 +145,7 @@ export async function saveProfileAction(_prev: AuthState, formData: FormData): P
   const d = parsed.data;
   const wasOnboarded = current.profile.onboarded;
   try {
-    run(
+    await run(
       `UPDATE profiles SET age=?, grade=?, institution=?, board=?, language=?, wake_time=?, sleep_time=?,
         school_start=?, school_end=?, study_hours=?, screen_time=?, goals=?, weak_chapters=?, subjects=?, weak_subjects=?,
         onboarded=1, updated_at=? WHERE user_id=?`,
@@ -147,15 +161,16 @@ export async function saveProfileAction(_prev: AuthState, formData: FormData): P
     for (let i = 0; i < Math.min(subjects.length, 3); i++) {
       if (!titles[i] || !dates[i] || !subjects[i]) continue;
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dates[i])) continue;
-      run(
+      await run(
         "INSERT INTO exams (id, user_id, title, subject, date, syllabus, created_at) VALUES (?,?,?,?,?,?,?)",
         `ex_${crypto.randomUUID().slice(0, 12)}`, current.user.id, titles[i].slice(0, 100), subjects[i].slice(0, 60), dates[i], "[]", nowIso(),
       );
     }
 
-    evaluateAchievements(current.user.id);
+    await evaluateAchievements(current.user.id);
     revalidatePath("/", "layout");
-  } catch {
+  } catch (err) {
+    if (err instanceof StorageConfigError) return { error: err.message };
     return { error: "We could not save your profile. Please try again." };
   }
   if (!wasOnboarded) redirect("/dashboard");
@@ -166,7 +181,7 @@ export async function setThemeAction(theme: "dark" | "light"): Promise<ActionRes
   const current = await getCurrentUser();
   if (!current) return { ok: false, error: "Not signed in" };
   try {
-    run("UPDATE profiles SET theme = ?, updated_at = ? WHERE user_id = ?", theme, nowIso(), current.user.id);
+    await run("UPDATE profiles SET theme = ?, updated_at = ? WHERE user_id = ?", theme, nowIso(), current.user.id);
     const store = await cookies();
     store.set("sv_theme", theme, { path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax" });
     revalidatePath("/", "layout");

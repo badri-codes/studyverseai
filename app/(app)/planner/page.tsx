@@ -8,9 +8,9 @@ export default async function PlannerPage() {
   const today = dateKey();
   const from = addDays(today, -1);
   const to = addDays(today, 20);
-  const tasks = all<Task>("SELECT * FROM tasks WHERE user_id = ? AND date >= ? AND date <= ? ORDER BY date, start_min", profile.user_id, from, to);
-  const exams = all<Exam>("SELECT * FROM exams WHERE user_id = ? AND date >= ? ORDER BY date", profile.user_id, today);
-  const goals = all<Goal>("SELECT * FROM goals WHERE user_id = ? ORDER BY created_at DESC", profile.user_id);
+  const tasks = await all<Task>("SELECT * FROM tasks WHERE user_id = ? AND date >= ? AND date <= ? ORDER BY date, start_min", profile.user_id, from, to);
+  const exams = await all<Exam>("SELECT * FROM exams WHERE user_id = ? AND date >= ? ORDER BY date", profile.user_id, today);
+  const goals = await all<Goal>("SELECT * FROM goals WHERE user_id = ? ORDER BY created_at DESC", profile.user_id);
   return (
     <PlannerView
       today={today}
