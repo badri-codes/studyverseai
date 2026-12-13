@@ -6,12 +6,11 @@ import fs from "node:fs/promises";
 import { z } from "zod";
 import { revalidatePath } from "next/cache";
 import { getCurrentUser } from "@/lib/auth";
-import { one, run, nowIso } from "@/lib/db";
+import { one, run, nowIso, getUploadDir } from "@/lib/db";
 import { deriveNotes } from "@/lib/extract";
 import { aiChat, aiStatus, AiError, buildTutorSystem, consumeAiUsage } from "@/lib/ai";
 import type { ActionResult, Material } from "@/lib/types";
 
-const UPLOAD_DIR = () => path.join(process.env.STUDYVERSE_DATA_DIR || path.join(process.cwd(), "data"), "uploads");
 const MAX_BYTES = 24 * 1024 * 1024;
 
 function extFor(name: string, mime: string): string {
@@ -40,9 +39,17 @@ export async function uploadMaterialAction(formData: FormData): Promise<ActionRe
   const id = `mat_${randomUUID().slice(0, 12)}`;
   const ext = extFor(file.name, file.type);
   const safeName = `${id}${ext}`;
-  const buffer = Buffer.from(await file.arrayBuffer());
-  await fs.mkdir(UPLOAD_DIR(), { recursive: true });
-  await fs.writeFile(path.join(UPLOAD_DIR(), safeName), buffer);
+  let buffer: Buffer;
+  let filePath: string | undefined;
+  try {
+    buffer = Buffer.from(await file.arrayBuffer());
+    const uploadDir = getUploadDir();
+    await fs.mkdir(uploadDir, { recursive: true });
+    filePath = path.join(uploadDir, safeName);
+    await fs.writeFile(filePath, buffer);
+  } catch {
+    return { ok: false, error: "Could not save this file to storage. Please try again." };
+  }
 
   const title = String(formData.get("title") || file.name.replace(/\.[^.]+$/, "")).slice(0, 140) || "Untitled lecture";
   const at = nowIso();
@@ -62,11 +69,14 @@ export async function uploadMaterialAction(formData: FormData): Promise<ActionRe
     }
   }
 
-  run(
+  try { run(
     "INSERT INTO materials (id, user_id, title, kind, filename, mime, transcript, status, notes, ai_notes, error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
     id, current.user.id, title, file.type.startsWith("video/") ? "video" : file.type.startsWith("audio/") ? "audio" : "transcript",
     safeName, file.type || "application/octet-stream", transcript, status, notes, "", error, at, at,
-  );
+  ); } catch {
+    if (filePath) { try { await fs.unlink(filePath); } catch { /* best effort cleanup */ } }
+    return { ok: false, error: "Could not save this upload. Please try again." };
+  }
   revalidatePath("/video-notes");
   return {
     ok: true,
@@ -78,7 +88,9 @@ export async function uploadMaterialAction(formData: FormData): Promise<ActionRe
 export async function processMaterialAction(materialId: string): Promise<ActionResult<{ notesReady: boolean; words: number }>> {
   const current = await getCurrentUser();
   if (!current) return { ok: false, error: "Session expired." };
-  const material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id);
+  let material: Material | undefined;
+  try { material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id); }
+  catch { return { ok: false, error: "Storage is unavailable. Please try again." }; }
   if (!material) return { ok: false, error: "Upload not found." };
   const key = process.env.OPENAI_API_KEY;
   if (!key) {
@@ -89,7 +101,7 @@ export async function processMaterialAction(materialId: string): Promise<ActionR
     };
   }
   if (!material.filename) return { ok: false, error: "No stored file for this upload." };
-  const filePath = path.join(UPLOAD_DIR(), material.filename);
+  const filePath = path.join(getUploadDir(), material.filename);
   let buffer: Buffer;
   try {
     buffer = await fs.readFile(filePath);
@@ -98,10 +110,13 @@ export async function processMaterialAction(materialId: string): Promise<ActionR
   }
   if (buffer.length > 25 * 1024 * 1024) return { ok: false, error: "Whisper accepts up to 25 MB per request. Trim the audio or paste a transcript." };
 
-  const usage = consumeAiUsage(current.user.id);
+  let usage: ReturnType<typeof consumeAiUsage>;
+  try { usage = consumeAiUsage(current.user.id); }
+  catch { return { ok: false, error: "Storage is unavailable. Please try again." }; }
   if (!usage.allowed) return { ok: false, code: "limit", error: `Daily AI limit reached (${usage.limit}).` };
 
-  run("UPDATE materials SET status = 'processing', error = '', updated_at = ? WHERE id = ?", nowIso(), materialId);
+  try { run("UPDATE materials SET status = 'processing', error = '', updated_at = ? WHERE id = ?", nowIso(), materialId); }
+  catch { return { ok: false, error: "Could not update this upload. Please try again." }; }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 180_000);
   try {
@@ -118,13 +133,13 @@ export async function processMaterialAction(materialId: string): Promise<ActionR
     if (!res.ok) {
       const body = await res.text();
       const msg = `Transcription failed (${res.status}). ${body.slice(0, 200)}`;
-      run("UPDATE materials SET status = 'error', error = ?, updated_at = ? WHERE id = ?", msg, nowIso(), materialId);
+      try { run("UPDATE materials SET status = 'error', error = ?, updated_at = ? WHERE id = ?", msg, nowIso(), materialId); } catch { /* return the service error either way */ }
       return { ok: false, error: msg };
     }
     const data = (await res.json()) as { text?: string; segments?: { start: number; text: string }[] };
     const text = (data.text || "").trim();
     if (!text) {
-      run("UPDATE materials SET status = 'error', error = 'No speech detected', updated_at = ? WHERE id = ?", nowIso(), materialId);
+      try { run("UPDATE materials SET status = 'error', error = 'No speech detected', updated_at = ? WHERE id = ?", nowIso(), materialId); } catch { /* preserve controlled response */ }
       return { ok: false, error: "No speech was detected in this recording." };
     }
     const transcript = data.segments?.length
@@ -135,12 +150,13 @@ export async function processMaterialAction(materialId: string): Promise<ActionR
         }).join("\n")
       : text;
     const derived = deriveNotes(transcript);
-    run("UPDATE materials SET transcript = ?, notes = ?, status = 'ready', error = '', updated_at = ? WHERE id = ?", transcript, derived.markdown, nowIso(), materialId);
+    try { run("UPDATE materials SET transcript = ?, notes = ?, status = 'ready', error = '', updated_at = ? WHERE id = ?", transcript, derived.markdown, nowIso(), materialId); }
+    catch { return { ok: false, error: "Could not save the transcript. Please try again." }; }
     revalidatePath("/video-notes");
     return { ok: true, data: { notesReady: true, words: derived.wordCount }, message: "Transcribed and notes generated." };
   } catch (err) {
     const msg = (err as Error).name === "AbortError" ? "Transcription timed out. Try a shorter recording." : "Could not reach the transcription service.";
-    run("UPDATE materials SET status = 'error', error = ?, updated_at = ? WHERE id = ?", msg, nowIso(), materialId);
+    try { run("UPDATE materials SET status = 'error', error = ?, updated_at = ? WHERE id = ?", msg, nowIso(), materialId); } catch { /* preserve controlled response */ }
     return { ok: false, error: msg };
   } finally {
     clearTimeout(timer);
@@ -157,7 +173,12 @@ export async function saveTranscriptAction(input: z.infer<typeof transcriptInput
   if (!current) return { ok: false, error: "Session expired." };
   const parsed = transcriptInput.safeParse(input);
   if (!parsed.success) return { ok: false, error: parsed.error.issues[0].message };
-  const material = one<Material>("SELECT id FROM materials WHERE id = ? AND user_id = ?", parsed.data.materialId, current.user.id);
+  let material: { id: string } | undefined;
+  try {
+    material = one<Material>("SELECT id FROM materials WHERE id = ? AND user_id = ?", parsed.data.materialId, current.user.id);
+  } catch {
+    return { ok: false, error: "Storage is unavailable. Please try again." };
+  }
   if (!material) return { ok: false, error: "Upload not found." };
   try {
     const derived = deriveNotes(parsed.data.transcript);
@@ -172,12 +193,19 @@ export async function saveTranscriptAction(input: z.infer<typeof transcriptInput
 export async function polishMaterialNotesAction(materialId: string): Promise<ActionResult<{ notes: string }>> {
   const current = await getCurrentUser();
   if (!current) return { ok: false, error: "Session expired." };
-  const material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id);
+  let material: Material | undefined;
+  try { material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id); }
+  catch { return { ok: false, error: "Storage is unavailable. Please try again." }; }
   if (!material) return { ok: false, error: "Upload not found." };
   if (!material.transcript) return { ok: false, error: "Transcribe or paste a transcript first." };
   const status = aiStatus();
   if (!status.configured) return { ok: false, code: "not_configured", error: "AI study notes need a provider key in .env. Extractive notes are already available." };
-  const usage = consumeAiUsage(current.user.id, status.limit);
+  let usage: ReturnType<typeof consumeAiUsage>;
+  try {
+    usage = consumeAiUsage(current.user.id, status.limit);
+  } catch {
+    return { ok: false, error: "Storage is unavailable. Please try again." };
+  }
   if (!usage.allowed) return { ok: false, code: "limit", error: `Daily AI limit reached (${usage.limit}).` };
   try {
     const notes = await aiChat([
@@ -196,12 +224,15 @@ export async function polishMaterialNotesAction(materialId: string): Promise<Act
 export async function deleteMaterialAction(materialId: string): Promise<ActionResult> {
   const current = await getCurrentUser();
   if (!current) return { ok: false, error: "Session expired." };
-  const material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id);
+  let material: Material | undefined;
+  try { material = one<Material>("SELECT * FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id); }
+  catch { return { ok: false, error: "Storage is unavailable. Please try again." }; }
   if (!material) return { ok: false, error: "Upload not found." };
   if (material.filename) {
-    try { await fs.unlink(path.join(UPLOAD_DIR(), material.filename)); } catch { /* already gone */ }
+    try { await fs.unlink(path.join(getUploadDir(), material.filename)); } catch { /* already gone */ }
   }
-  run("DELETE FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id);
+  try { run("DELETE FROM materials WHERE id = ? AND user_id = ?", materialId, current.user.id); }
+  catch { return { ok: false, error: "Could not delete this upload. Please try again." }; }
   revalidatePath("/video-notes");
   return { ok: true, message: "Upload deleted." };
 }

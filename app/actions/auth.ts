@@ -56,17 +56,21 @@ export async function loginAction(_prev: AuthState, formData: FormData): Promise
   const safeNext = next.startsWith("/") && !next.startsWith("//") ? next : "/dashboard";
 
   if (!email || !password) return { error: "Enter your email and password." };
-  if (!checkLoginRate(`login:${email}`)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
-
-  const row = one<{ id: string; password_hash: string; onboarding: number }>(
-    `SELECT u.id, u.password_hash, p.onboarded AS onboarding FROM users u JOIN profiles p ON p.user_id = u.id WHERE u.email = ?`,
-    email,
-  );
-  if (!row || !verifyPassword(password, row.password_hash)) {
-    return { error: "Email or password is incorrect." };
+  let row: { id: string; password_hash: string; onboarding: number } | undefined;
+  try {
+    if (!checkLoginRate(`login:${email}`)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
+    row = one<{ id: string; password_hash: string; onboarding: number }>(
+      `SELECT u.id, u.password_hash, p.onboarded AS onboarding FROM users u JOIN profiles p ON p.user_id = u.id WHERE u.email = ?`,
+      email,
+    );
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      return { error: "Email or password is incorrect." };
+    }
+    clearLoginRate(`login:${email}`);
+    await createSession(row.id);
+  } catch {
+    return { error: "Sign in is temporarily unavailable. Please try again." };
   }
-  clearLoginRate(`login:${email}`);
-  await createSession(row.id);
   redirect(row.onboarding ? safeNext : "/onboarding");
 }
 
@@ -126,30 +130,34 @@ export async function saveProfileAction(_prev: AuthState, formData: FormData): P
   }
   const d = parsed.data;
   const wasOnboarded = current.profile.onboarded;
-  run(
-    `UPDATE profiles SET age=?, grade=?, institution=?, board=?, language=?, wake_time=?, sleep_time=?,
-      school_start=?, school_end=?, study_hours=?, screen_time=?, goals=?, weak_chapters=?, subjects=?, weak_subjects=?,
-      onboarded=1, updated_at=? WHERE user_id=?`,
-    d.age, d.grade, d.institution, d.board, d.language, d.wake_time, d.sleep_time,
-    d.school_start, d.school_end, d.study_hours, d.screen_time, d.goals, d.weak_chapters,
-    JSON.stringify(d.subjects), JSON.stringify(d.weak_subjects), nowIso(), current.user.id,
-  );
-
-  // Optional initial exam rows (onboarding form)
-  const subjects = formData.getAll("exam_subject").map(String);
-  const titles = formData.getAll("exam_title").map(String);
-  const dates = formData.getAll("exam_date").map(String);
-  for (let i = 0; i < Math.min(subjects.length, 3); i++) {
-    if (!titles[i] || !dates[i] || !subjects[i]) continue;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dates[i])) continue;
+  try {
     run(
-      "INSERT INTO exams (id, user_id, title, subject, date, syllabus, created_at) VALUES (?,?,?,?,?,?,?)",
-      `ex_${crypto.randomUUID().slice(0, 12)}`, current.user.id, titles[i].slice(0, 100), subjects[i].slice(0, 60), dates[i], "[]", nowIso(),
+      `UPDATE profiles SET age=?, grade=?, institution=?, board=?, language=?, wake_time=?, sleep_time=?,
+        school_start=?, school_end=?, study_hours=?, screen_time=?, goals=?, weak_chapters=?, subjects=?, weak_subjects=?,
+        onboarded=1, updated_at=? WHERE user_id=?`,
+      d.age, d.grade, d.institution, d.board, d.language, d.wake_time, d.sleep_time,
+      d.school_start, d.school_end, d.study_hours, d.screen_time, d.goals, d.weak_chapters,
+      JSON.stringify(d.subjects), JSON.stringify(d.weak_subjects), nowIso(), current.user.id,
     );
-  }
 
-  evaluateAchievements(current.user.id);
-  revalidatePath("/", "layout");
+    // Optional initial exam rows (onboarding form)
+    const subjects = formData.getAll("exam_subject").map(String);
+    const titles = formData.getAll("exam_title").map(String);
+    const dates = formData.getAll("exam_date").map(String);
+    for (let i = 0; i < Math.min(subjects.length, 3); i++) {
+      if (!titles[i] || !dates[i] || !subjects[i]) continue;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dates[i])) continue;
+      run(
+        "INSERT INTO exams (id, user_id, title, subject, date, syllabus, created_at) VALUES (?,?,?,?,?,?,?)",
+        `ex_${crypto.randomUUID().slice(0, 12)}`, current.user.id, titles[i].slice(0, 100), subjects[i].slice(0, 60), dates[i], "[]", nowIso(),
+      );
+    }
+
+    evaluateAchievements(current.user.id);
+    revalidatePath("/", "layout");
+  } catch {
+    return { error: "We could not save your profile. Please try again." };
+  }
   if (!wasOnboarded) redirect("/dashboard");
   return { ok: true };
 }
@@ -157,9 +165,11 @@ export async function saveProfileAction(_prev: AuthState, formData: FormData): P
 export async function setThemeAction(theme: "dark" | "light"): Promise<ActionResult> {
   const current = await getCurrentUser();
   if (!current) return { ok: false, error: "Not signed in" };
-  run("UPDATE profiles SET theme = ?, updated_at = ? WHERE user_id = ?", theme, nowIso(), current.user.id);
-  const store = await cookies();
-  store.set("sv_theme", theme, { path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax" });
-  revalidatePath("/", "layout");
+  try {
+    run("UPDATE profiles SET theme = ?, updated_at = ? WHERE user_id = ?", theme, nowIso(), current.user.id);
+    const store = await cookies();
+    store.set("sv_theme", theme, { path: "/", maxAge: 60 * 60 * 24 * 365, sameSite: "lax" });
+    revalidatePath("/", "layout");
+  } catch { return { ok: false, error: "Could not save your theme. Please try again." }; }
   return { ok: true };
 }

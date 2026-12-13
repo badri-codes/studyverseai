@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 import { one, run, nowIso, uid } from "./db";
@@ -41,10 +41,13 @@ export async function createSession(userId: string): Promise<void> {
     nowIso(),
   );
   const store = await cookies();
+  const requestHeaders = await headers();
   store.set(COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: requestHeaders.get("x-forwarded-proto")?.split(",")[0].trim() === "https" ||
+      requestHeaders.get("origin")?.startsWith("https://") === true ||
+      process.env.APP_URL?.startsWith("https://") === true,
     path: "/",
     expires,
   });

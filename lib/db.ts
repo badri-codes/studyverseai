@@ -1,12 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
-import { FORMULAS, QUESTIONS } from "./content";
+import os from "node:os";
+import { FORMULAS, QUESTIONS } from "./content.ts";
 
 export type DB = DatabaseSync;
 
 const SCHEMA = `
-PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS users (
@@ -252,12 +252,32 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 );
 `;
 
+function isWritableDir(dir: string): boolean {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.sv-write-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, "");
+    fs.unlinkSync(probe);
+    return true;
+  } catch { return false; }
+}
+
+export function getDataDir(): string {
+  const candidates = [process.env.STUDYVERSE_DATA_DIR, path.join(process.cwd(), "data"), path.join(os.tmpdir(), "studyverse-data")].filter(Boolean) as string[];
+  for (const candidate of candidates) if (isWritableDir(candidate)) return candidate;
+  throw new Error("No writable data directory is available");
+}
+
+export function getUploadDir(): string { return path.join(getDataDir(), "uploads"); }
+
 function createDb(): DatabaseSync {
-  const dataDir = process.env.STUDYVERSE_DATA_DIR || path.join(process.cwd(), "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  fs.mkdirSync(path.join(dataDir, "uploads"), { recursive: true });
-  const db = new DatabaseSync(process.env.STUDYVERSE_DB || path.join(dataDir, "studyverse.db"));
+  const dataDir = getDataDir();
+  const configuredDbPath = process.env.STUDYVERSE_DB;
+  const dbPath = configuredDbPath && isWritableDir(path.dirname(configuredDbPath))
+    ? configuredDbPath : path.join(dataDir, "studyverse.db");
+  const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA busy_timeout = 5000;");
+  try { db.exec("PRAGMA journal_mode = WAL;"); } catch { db.exec("PRAGMA journal_mode = DELETE;"); }
   db.exec(SCHEMA);
   seed(db);
   return db;
@@ -286,8 +306,10 @@ function seed(db: DatabaseSync) {
 
 const globalForDb = globalThis as unknown as { __svDb?: DatabaseSync };
 
-export const db: DatabaseSync = globalForDb.__svDb ?? createDb();
-if (process.env.NODE_ENV !== "production") globalForDb.__svDb = db;
+export function getDb(): DatabaseSync {
+  if (!globalForDb.__svDb) globalForDb.__svDb = createDb();
+  return globalForDb.__svDb;
+}
 
 export function uid(prefix = ""): string {
   return prefix + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
@@ -317,19 +339,19 @@ export function daysBetween(a: string, b: string): number {
 }
 
 export function one<T = Record<string, unknown>>(sql: string, ...params: unknown[]): T | undefined {
-  const row = db.prepare(sql).get(...(params as never[])) as Record<string, unknown> | undefined;
+  const row = getDb().prepare(sql).get(...(params as never[])) as Record<string, unknown> | undefined;
   return row ? ({ ...row } as T) : undefined;
 }
 
 export function all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): T[] {
-  const rows = db.prepare(sql).all(...(params as never[])) as Record<string, unknown>[];
+  const rows = getDb().prepare(sql).all(...(params as never[])) as Record<string, unknown>[];
   // node:sqlite returns null-prototype objects; clone so they can cross the
   // server → client component boundary as plain serializable objects.
   return rows.map((row) => ({ ...row })) as T[];
 }
 
 export function run(sql: string, ...params: unknown[]) {
-  return db.prepare(sql).run(...(params as never[]));
+  return getDb().prepare(sql).run(...(params as never[]));
 }
 
 export function parseJson<T>(value: string | null | undefined, fallback: T): T {

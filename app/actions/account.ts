@@ -6,7 +6,7 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 import { getCurrentUser, verifyPassword, destroySession } from "@/lib/auth";
-import { all, run, one, nowIso } from "@/lib/db";
+import { all, run, one, nowIso, getUploadDir } from "@/lib/db";
 import type { ActionResult } from "@/lib/types";
 
 const TABLES: { table: string; key: string }[] = [
@@ -49,7 +49,7 @@ export async function deleteAccountAction(password: string): Promise<ActionResul
     return { ok: false, error: "Password is incorrect. Your account was not deleted." };
   }
   const materials = all<{ filename: string }>("SELECT filename FROM materials WHERE user_id = ?", current.user.id);
-  const uploadDir = path.join(process.env.STUDYVERSE_DATA_DIR || path.join(process.cwd(), "data"), "uploads");
+  const uploadDir = getUploadDir();
   for (const m of materials) {
     if (m.filename) {
       try { await fs.unlink(path.join(uploadDir, m.filename)); } catch { /* ignore */ }

@@ -1,5 +1,5 @@
 import { requireOnboarded } from "@/lib/auth";
-import { all, dateKey, addDays } from "@/lib/db";
+import { all, dateKey, addDays, parseJson } from "@/lib/db";
 import type { Exam, Goal, Task } from "@/lib/types";
 import { PlannerView } from "@/components/planner/PlannerView";
 
@@ -17,8 +17,8 @@ export default async function PlannerPage() {
       tasks={tasks}
       exams={exams}
       goals={goals}
-      subjects={JSON.parse(profile.subjects || "[]")}
-      weak={JSON.parse(profile.weak_subjects || "[]")}
+      subjects={parseJson<string[]>(profile.subjects, [])}
+      weak={parseJson<string[]>(profile.weak_subjects, [])}
       studyHours={profile.study_hours}
       wake={profile.wake_time}
       sleep={profile.sleep_time}
